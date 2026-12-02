@@ -65,3 +65,75 @@ def _lowpass(seg: np.ndarray, alpha: float) -> np.ndarray:
     zi = (alpha * seg[0])[None, :]
     y, _ = lfilter([1 - alpha], [1, -alpha], seg, axis=0, zi=zi)
     return y
+
+
+class OnlineShift:
+    """The same shifts, applied one sample at a time, for closed-loop simulation.
+
+    Draws its parameters the way `apply_shift` does for the same `seed`, given the
+    per-channel `scale` (apply_shift uses the std of the data it's applied to, which
+    a streaming loop doesn't have; pass the std of a reference recording).
+    gain, offset, rotation and drift match `apply_shift` exactly. noise and wear draw
+    fresh noise per sample (same distribution). dead_mag freezes the dead sensor at
+    its first reading of the episode instead of its median.
+
+        sh = OnlineShift("wear", seed=1, scale=ref_std); sh.reset()
+        for t, x in stream: x_shifted = sh(x, t)
+    """
+
+    def __init__(self, kind: str, severity: float = 1.0, seed: int = 0, scale: np.ndarray | None = None):
+        if kind not in SHIFTS + ["none"]:
+            raise ValueError(f"unknown shift {kind}")
+        nch = len(MAG_COLS)
+        self.kind, self.severity, self.nch = kind, severity, nch
+        self.scale = np.ones(nch) if scale is None else np.asarray(scale, float) + 1e-6
+        self.rng = np.random.default_rng(seed)
+        r = self.rng
+        if kind == "gain":
+            self.g = 1.0 + r.normal(0, 0.15 * severity, nch)
+        elif kind == "offset":
+            self.off = r.normal(0, 0.5 * severity, nch) * self.scale
+        elif kind == "drift":
+            self.slope = r.normal(0, 0.15 * severity, nch) * self.scale
+        elif kind == "dead_mag":
+            self.m = int(r.integers(nch // 3))
+        elif kind == "rotation":
+            a = np.deg2rad(10.0 * severity)
+            self.c, self.s = np.cos(a), np.sin(a)
+        self.reset()
+
+    def reset(self):
+        """Call at the start of every episode (trial)."""
+        self.t0 = None
+        self.y = None
+        self.dead = None
+
+    def __call__(self, x: np.ndarray, t: float) -> np.ndarray:
+        x = np.array(x, dtype=float)
+        k, sev = self.kind, self.severity
+        if self.t0 is None:
+            self.t0 = t
+        if k == "gain":
+            x *= self.g
+        elif k == "offset":
+            x += self.off
+        elif k == "rotation":
+            for m in range(self.nch // 3):
+                xi, yi = 3 * m, 3 * m + 1
+                a, b = x[xi], x[yi]
+                x[xi], x[yi] = self.c * a - self.s * b, self.s * a + self.c * b
+        elif k == "drift":
+            x += (t - self.t0) * self.slope
+        elif k == "noise":
+            x += self.rng.normal(0, 0.05 * sev, self.nch) * self.scale
+        elif k == "dead_mag":
+            sl = slice(3 * self.m, 3 * self.m + 3)
+            if self.dead is None:
+                self.dead = x[sl].copy()
+            x[sl] = self.dead
+        elif k == "wear":
+            x *= 1.0 - min(0.5, 0.15 * sev)
+            alpha = min(0.6, 0.25 * sev)
+            self.y = x if self.y is None else alpha * self.y + (1 - alpha) * x
+            x = self.y + self.rng.normal(0, 0.03 * sev, self.nch) * self.scale
+        return x

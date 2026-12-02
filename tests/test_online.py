@@ -34,3 +34,33 @@ def test_predictor_roundtrip(tmp_path):
     np.testing.assert_allclose(p_stream, p_batch, atol=1e-6)
     assert all(0 <= o["trust"] <= 1 for o in outs)
     assert 0 < pred.threshold < 1
+
+
+def test_online_shift_matches_batch():
+    import pytest
+    from reflex_calib.shifts import OnlineShift, apply_shift
+
+    df = generate(n_trials_per_object=1, seed=5).reset_index(drop=True)
+    g = df[df["trial"] == df["trial"].iloc[0]].reset_index(drop=True)
+    scale = g[MAG_COLS].to_numpy().std(0)
+    for kind in ["none", "gain", "offset", "rotation", "drift"]:
+        want = apply_shift(g, kind, 1.0, seed=2)[MAG_COLS].to_numpy()
+        sh = OnlineShift(kind, 1.0, seed=2, scale=scale)
+        got = np.array([sh(r, t) for r, t in zip(g[MAG_COLS].to_numpy(), g["t"])])
+        np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-6, err_msg=kind)
+    for kind in ["noise", "dead_mag", "wear"]:  # stochastic or state-based: check shape/behaviour
+        sh = OnlineShift(kind, 1.0, seed=2, scale=scale)
+        got = np.array([sh(r, t) for r, t in zip(g[MAG_COLS].to_numpy(), g["t"])])
+        assert got.shape == (len(g), len(MAG_COLS)) and np.isfinite(got).all()
+    with pytest.raises(ValueError):
+        OnlineShift("melted")
+
+
+def test_synth_helpers_reproduce_generate():
+    from reflex_calib.synth import contact_response, geometry, render
+
+    mix, base = geometry()
+    assert mix.shape == (len(MAG_COLS), 3) and base.shape == (len(MAG_COLS),)
+    skin = dict(gain=np.ones(len(MAG_COLS)), offset=np.zeros(len(MAG_COLS)), noise=0.0)
+    z = render(contact_response(np.zeros((4, 3)), 1.0), mix, base, skin, np.random.default_rng(0))
+    np.testing.assert_allclose(z, np.tile(base, (4, 1)))

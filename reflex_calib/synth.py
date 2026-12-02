@@ -62,6 +62,38 @@ def _mixing(rng: np.random.Generator) -> np.ndarray:
 GEOMETRY_SEED = 12345
 
 
+def geometry() -> tuple[np.ndarray, np.ndarray]:
+    """The fixed sensor geometry every synthetic skin shares: (mix (15, 3), base (15,))."""
+    geo = np.random.default_rng(GEOMETRY_SEED)
+    mix = _mixing(geo)
+    base = geo.normal(0, 40, len(MAG_COLS))
+    return mix, base
+
+
+def incipient_level(ratio, lead: float):
+    """0..1 incipient-slip level from load ratio |S| / (mu N). Starts at `lead`, 1 at gross slip."""
+    return np.clip((np.asarray(ratio) - lead) / (1 - lead), 0, 1) ** 2
+
+
+def vib_amplitude(incipient, slipping, vib_gain: float):
+    """Stick-slip vibration amplitude (force units) before and during gross slip."""
+    return vib_gain * (0.05 * np.asarray(incipient) + 0.12 * np.asarray(slipping))
+
+
+def contact_response(forces: np.ndarray, stiffness: float) -> np.ndarray:
+    """Soft objects spread contact: weaker, saturating response. forces (..., 3) = (Sx, Sy, N)."""
+    k = stiffness
+    return np.tanh(forces * k) / max(k, 1e-3) * (0.6 + 0.4 * k)
+
+
+def render(resp: np.ndarray, mix: np.ndarray, base: np.ndarray, skin: dict,
+           rng: np.random.Generator) -> np.ndarray:
+    """Contact response (..., 3) -> raw magnetometer channels (..., 15) for one skin, with noise."""
+    sig = base + resp @ mix.T
+    sig = sig * skin["gain"] + skin["offset"]
+    return sig + rng.normal(0, skin["noise"], sig.shape)
+
+
 def simulate_trial(rng, obj: dict, skin: dict, mix: np.ndarray, base: np.ndarray,
                    fs: float = 100.0, slip_trial: bool = True) -> tuple[np.ndarray, np.ndarray]:
     dur = rng.uniform(3.0, 5.0)
@@ -91,21 +123,16 @@ def simulate_trial(rng, obj: dict, skin: dict, mix: np.ndarray, base: np.ndarray
     # Incipient slip: micro-vibration ramping up before gross slip.
     ratio = np.where(limit > 1e-6, S_mag / np.maximum(limit, 1e-6), 0)
     lead = rng.uniform(0.6, 0.9)
-    incipient = np.clip((ratio - lead) / (1 - lead), 0, 1) ** 2
+    incipient = incipient_level(ratio, lead)
     f = obj["texture_hz"] * (1 + 0.1 * rng.normal())
-    vib_amp = obj["vib_gain"] * (0.05 * incipient + 0.12 * slip)
+    vib_amp = vib_amplitude(incipient, slip, obj["vib_gain"])
     vib = vib_amp * (np.sin(2 * np.pi * f * t + rng.uniform(0, 6)) + 0.5 * rng.normal(0, 1, n))
 
     Sx = S_eff * np.cos(ang) + vib * np.cos(ang)
     Sy = S_eff * np.sin(ang) + vib * np.sin(ang)
     Nn = N + 0.3 * vib
     forces = np.stack([Sx, Sy, Nn], axis=1)
-    # Soft objects spread contact: weaker, saturating response.
-    k = obj["stiffness"]
-    resp = np.tanh(forces * k) / max(k, 1e-3) * (0.6 + 0.4 * k)
-    sig = base + resp @ mix.T
-    sig = sig * skin["gain"] + skin["offset"]
-    sig += rng.normal(0, skin["noise"], sig.shape)
+    sig = render(contact_response(forces, obj["stiffness"]), mix, base, skin, rng)
     labels = slip.astype(int)
     return np.column_stack([t, sig]), labels
 
@@ -113,9 +140,7 @@ def simulate_trial(rng, obj: dict, skin: dict, mix: np.ndarray, base: np.ndarray
 def generate(n_trials_per_object: int = 12, fs: float = 100.0, seed: int = 0,
              skins: list[dict] | None = None, static_fraction: float = 0.25) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    geo = np.random.default_rng(GEOMETRY_SEED)
-    mix = _mixing(geo)
-    base = geo.normal(0, 40, len(MAG_COLS))
+    mix, base = geometry()
     objs = make_objects(np.random.default_rng(GEOMETRY_SEED + 1))
     skins = skins or [make_skin(rng)]
     rows = []
